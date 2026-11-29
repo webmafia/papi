@@ -39,7 +39,7 @@ if err != nil {
 }
 ```
 
-The default document version remains 3.0. When `Options.OpenAPI` is set, webhook registration requires 3.1. You can also send webhooks without an OpenAPI document. Use `api.WriteOpenAPI` to write the generated JSON, or set `Options.ExposeOpenAPI` to serve it at `/openapi.json`.
+The default document version remains 3.0. When `Options.OpenAPI` is set, webhook registration requires 3.1. You can also send webhooks without an OpenAPI document. Use `api.WriteOpenAPI` to write the generated JSON; see the [README](../README.md#exposing-openapi) for serving it over HTTP, with or without authentication.
 
 ## Create webhooks through the shared service
 

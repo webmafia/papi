@@ -20,6 +20,42 @@ go get github.com/webmafia/papi
 ## Usage
 See the [example](./example) for a full example of how it's used.
 
+### Exposing OpenAPI
+
+Set `Options.OpenAPI` to an `openapi.Document` to generate documentation. To serve it at `/openapi.json`, register a route yourself. Call this helper after registering all other routes and webhooks, before starting the server. It uses the standard library's `bytes` package to encode the document once at startup:
+
+```go
+func exposeOpenAPI(api *papi.API) error {
+	var document bytes.Buffer
+	if err := api.WriteOpenAPI(&document); err != nil {
+		return err
+	}
+
+	type request struct {
+		Policy struct{} `perm:"-"`
+	}
+
+	return papi.AddRoute(papi.Advanced(api), papi.AdvancedRoute[request, struct{}]{
+		Method:         "GET",
+		Path:           "/openapi.json",
+		HiddenFromDocs: true,
+		Handler: func(ctx *papi.RequestCtx, _ *request, _ *struct{}) error {
+			ctx.SetContentType("application/json")
+			ctx.SetBody(document.Bytes())
+			return nil
+		},
+	})
+}
+```
+
+The `perm:"-"` tag skips the route's permission check for public access; your gatekeeper's `BeforeRequest` hook still runs. To require authentication and permission, configure a `security.Gatekeeper` on the registry and replace that field with:
+
+```go
+Policy struct{} `perm:"read:openapi"`
+```
+
+The gatekeeper must authenticate the caller and enforce `read:openapi` in `CheckPermission`. Use your application's policy type instead of `struct{}` if it requires one. Permission tags are only enforced when a gatekeeper is configured. `HiddenFromDocs: true` omits the endpoint from the generated document without affecting its accessibility or authentication.
+
 ### Webhooks
 
 Papi sends typed JSON webhooks and generates OpenAPI 3.1 webhook documentation. Send directly, or use the shared delivery service with application-provided storage for persistent delivery, subscriber fan-out, workers, and retries.
