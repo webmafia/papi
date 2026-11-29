@@ -20,6 +20,12 @@ go get github.com/webmafia/papi
 ## Usage
 See the [example](./example) for a full example of how it's used.
 
+### Webhooks
+
+Papi sends typed JSON webhooks and generates OpenAPI 3.1 webhook documentation. Send directly, or use the shared delivery service with application-provided storage for persistent delivery, subscriber fan-out, workers, and retries.
+
+See the [webhook guide](./docs/webhooks.md) for examples of both approaches.
+
 ### Routing
 Papi uses generics in routes to leverage static typing - this also makes it possible to generate an OpenAPI documentation automatically that is always 100% up to date with the code. As generics in Go only can be used on public types and functions, the following methods are public in the package:
 
