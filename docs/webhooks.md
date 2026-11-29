@@ -305,54 +305,89 @@ The documented `204` response has no response body or `content` entry. The field
 
 ## Shared webhook service
 
-Use one webhook service for the entire application to manage delivery for all webhook types. The service wraps webhook creation and owns a shared persistent queue, destination lookup, worker pool, and retry policy. Registering a webhook adds a definition to the existing service; it does not create another service or worker pool.
+Use one webhook service for the application. The service handles typed event registration, encoding, a shared worker pool, HTTP delivery, and retry policy. Your application supplies one `Store` implementation that owns subscriptions and persistent deliveries. Papi contains no SQL or database-specific logic.
 
 ### Create the service
 
-Provide implementations of the persistent queue and destination lookup interfaces:
-
 ```go
 service, err := webhook.NewService(api, webhook.ServiceOptions{
-    Queue:        queue,
-    Destinations: subscriptions,
-    Workers:      4,
-    Timeout:      10 * time.Second,
-    MaxAttempts:  5,
-    RetryDelay:   time.Second,
+    Store:       store,
+    Workers:     4,
+    Timeout:     10 * time.Second,
+    MaxAttempts: 5,
+    RetryDelay:  time.Second,
 })
 if err != nil {
     return err
 }
 ```
 
-Import `github.com/webmafia/papi/webhook` as `webhook` for the delivery service. `queue` implements its `Queue` interface using your application's persistent storage. `subscriptions` implements its `Destinations` interface:
+Import `github.com/webmafia/papi/webhook` as `webhook`. The adapter implements three methods:
 
 ```go
-type Destinations interface {
-    List(ctx context.Context, webhookName string) iter.Seq2[*papi.WebhookDestination, error]
+type Store interface {
+    Enqueue(ctx context.Context, name string, payload []byte) error
+    Claim(ctx context.Context, leaseDuration time.Duration, delivery *webhook.Delivery) error
+    Finish(ctx context.Context, delivery *webhook.Delivery, result *webhook.DeliveryResult) error
 }
 ```
 
-Import `iter` from the standard library. The lookup yields the URL and token for each subscriber to the named webhook. It can read a database cursor directly without constructing an intermediate slice. A yielded pointer can refer to one reused record; the service copies that record before advancing. Strings in the record must remain immutable. Yield `(nil, err)` for lookup or iteration errors, and stop if `yield` returns false. Keep the context and cursor valid throughout iteration and close the cursor when iteration ends, including early termination. The service does not own the subscription database. A store used by both examples implements `SubscriptionStore.Create` to write subscriptions and `Destinations.List` to read them by webhook name.
+The same adapter can implement the application-specific `SubscriptionStore.Create` method shown earlier to register subscriber URLs and tokens. Subscription management is not part of Papi's storage interface.
 
-The persistent queue adapter implements these methods using the exported `webhook.Job` and `webhook.Lease` types:
+### Enqueue an event
+
+`Enqueue` resolves subscriptions for the named event and atomically creates one queued delivery per destination. It must persist or copy the encoded payload before returning: the service reuses its encoding buffer immediately afterward. If no subscribers exist, enqueueing succeeds without creating deliveries.
+
+For example, an adapter using one database can select subscribers and insert all deliveries in one transaction. It can store the immutable payload once and reference it from multiple deliveries. Papi does not prescribe a schema or storage engine and does not provide a built-in adapter.
+
+Subscription membership is selected at enqueue time. The adapter determines whether queued deliveries retain destination credentials or load updated credentials when claimed. Retries must preserve each delivery's ID and payload.
+
+### Claim one delivery
+
+`Claim` atomically selects one ready delivery whose previous lease is absent or expired. It assigns a new claim token, increments the persistent attempt count, and fills the caller's reusable record:
 
 ```go
-type Queue interface {
-    Enqueue(context.Context, *webhook.Job) error
-    Claim(context.Context, time.Duration, *webhook.Job, *webhook.Lease) error
-    Save(context.Context, webhook.Lease, *webhook.Job) error
-    SaveDelivery(context.Context, webhook.Lease, int, *webhook.Delivery) error
-    Renew(context.Context, webhook.Lease, time.Duration) error
-    Release(context.Context, webhook.Lease, *webhook.Job) error
+type Delivery struct {
+    ID          string
+    ClaimToken  string
+    Name        string
+    Destination papi.WebhookDestination
+    Payload     []byte
+    Attempts    int
 }
 ```
 
-`Claim` atomically selects a pending job whose `NextAttempt` has arrived and whose previous lease is absent or expired. Its duration argument is the lease lifetime; return `webhook.ErrNoJob` when nothing is ready. Each claim receives a new lease token. `Claim` fills the caller-provided job and lease, reusing payload and delivery slice capacity where possible. `Save` persists the resolved snapshot while retaining the lease. `SaveDelivery` updates only the indexed destination's progress, without rewriting the payload or full snapshot. `Renew` extends the lease, and `Release` atomically saves final job progress and releases the lease. All lease-dependent updates must reject expired or superseded tokens with `webhook.ErrLeaseLost`. Do not delete completed or failed jobs; retain them for inspection and exclude them from future claims.
+`ID` identifies this destination's delivery and stays unchanged across retries. `Name` selects the webhook definition. `Payload` is already encoded JSON. `Attempts` includes the current claim, including claims followed by a worker crash before HTTP delivery. The adapter assigns delivery IDs; they are separate from your payload's event ID.
 
-Queue methods must honor contexts and support concurrent processes. Input pointers and slices are borrowed only for the duration of a call; persist or copy their contents before returning. Publishing uses pooled buffers, and workers reuse claim records, payload buffers, and destination snapshots. Do not retain these records in an adapter. Incremental delivery updates keep checkpoint storage work proportional to the number of destinations. Papi provides the delivery runtime, not a database-specific queue implementation. `Job` contains the event name, owned payload bytes, lookup attempts, destination progress, scheduling time, and state (`Pending`, `Complete`, or `Failed`). Its ID is generated at publish time and is separate from your payload's event ID.
+`ClaimToken` protects storage ownership. It is different from `Destination.Token`, which authenticates HTTP notifications to the receiver. Every claim, including a retry after lease expiry, must receive a new claim token.
 
-Service defaults are one worker, a 10-second timeout, five attempts, a one-second initial retry delay, a one-minute lease, and a 100-millisecond idle poll interval. `Timeout` also bounds queue and destination-lookup operations. Optional `LeaseDuration` and `PollInterval` override those defaults; leases must last at least three milliseconds. An optional `OnError func(error)` observes worker/storage errors and must be safe for concurrent calls and return promptly. Inspect retained jobs for terminal delivery failures.
+Return `webhook.ErrNoDelivery` when no delivery is ready. Reuse `delivery.Payload` capacity where possible. The output record and payload belong to the worker and must remain valid until its next claim; the adapter must not retain or overwrite them asynchronously.
+
+Each worker claims one delivery at a time. With four workers, up to four deliveries can be in progress, including deliveries of the same event to different destinations. Claim transactions must finish before returning; no database transaction should remain open during HTTP delivery.
+
+### Finish a claim
+
+After an attempt, Papi calls `Finish` with the claimed record and its outcome:
+
+```go
+type DeliveryResult struct {
+    State       webhook.State
+    NextAttempt time.Time
+    LastError   string
+}
+```
+
+| State | Storage action |
+| --- | --- |
+| `webhook.Complete` | Record successful acknowledgment; exclude the delivery from further claims. |
+| `webhook.Pending` | Schedule a retry at `NextAttempt` and release the claim. |
+| `webhook.Failed` | Record a permanent or exhausted failure; exclude the delivery from further claims. |
+
+`Finish` must atomically verify the claim token and unexpired lease before persisting the result and releasing ownership. Update the outcome and schedule, not the stored payload or claim counter. Return `webhook.ErrLeaseLost` if ownership has expired or changed. A previous worker must never overwrite a newer claim's progress.
+
+Pointers passed into store methods are borrowed only for the duration of the call. Consume or copy their contents before returning. All methods must honor contexts and support concurrent workers and processes. Retain terminal outcomes for inspection according to your application's retention policy.
+
+The runtime needs no destination-list interface, batch claims, full-event snapshots, intermediate checkpoints, or lease-renewal calls. One attempt consists of `Claim`, one HTTP request, and `Finish`.
 
 ### Register webhook definitions
 
@@ -370,11 +405,11 @@ if err != nil {
 }
 ```
 
-The payload value supplies the Go type; its contents are not sent. The package-level generic wrapper infers that type, calls `papi.NewWebhook` internally, and retains the resulting webhook in the shared service. Application code does not need to keep an `orderCreated` handle. This uses ordinary generic function type inference supported by Go 1.24, not generic methods.
+The sample supplies the Go payload type for inference; its value is not published. The wrapper calls `papi.NewWebhook` and retains the typed encoder and sender in the shared service. Application code does not need to keep an `orderCreated` handle.
 
-Repeat this call for each event type, always passing the same service. Webhook names must be unique within the service. Register the same definitions at every startup so queued events can be delivered after a restart. Registration prepares payload encoders and schemas before workers start.
+Use the same service for every event type. Names must be unique within the service. Register the same definitions at every startup before starting workers so persisted deliveries can be processed after a restart. Definitions and encoders remain in Go; subscriptions and queued deliveries belong to the store.
 
-The wrapper adds the webhook to the OpenAPI document at registration. Subscription routes require no documentation binding or reference to the service. Application code stores each subscription against its webhook name so the destination lookup can return the appropriate receivers.
+Registration adds the standalone webhook to the OpenAPI document. Subscription routes need no documentation binding or reference to the service.
 
 ### Publish events
 
@@ -388,13 +423,13 @@ event := OrderCreated{
 err := service.Publish(ctx, "orderCreated", &event)
 ```
 
-`Publish` checks the webhook name and payload type, serializes the event, and persists it in the queue. Supply the registered payload type or a pointer to it. Prefer `*OrderCreated` in this example to avoid copying and boxing a large event value. The payload is borrowed only until `Publish` returns. It returns after persistence succeeds, without waiting for HTTP delivery. Unknown names, mismatched payload types, encoding failures, and queue failures return an error.
+`Publish` checks the webhook name and payload type, encodes the event, and calls `Store.Enqueue`. It returns after that operation succeeds, without waiting for HTTP delivery. Unknown names, mismatched types, encoding failures, and storage failures return an error. Supply the registered type or a pointer to it; prefer a pointer to avoid copying and boxing a large event value.
 
-The context controls queue persistence. Once an event has been accepted, delivery is independent of that context. The queue persists the encoded bytes before `Publish` returns; it must not retain the publisher's pooled buffer or references to request data. Publishing by name is checked at runtime; it does not provide the compile-time payload checking of a typed webhook handle.
+The payload is borrowed until `Publish` returns. The context controls enqueueing; canceling it after acceptance does not cancel queued deliveries. The store must persist the bytes before returning, without retaining the publisher's pooled buffer or request-backed data. Publishing by name checks the payload type at runtime; direct typed webhook handles retain compile-time checking.
 
 ### Run workers and retries
 
-Start the service after registering all webhook definitions and subscription routes. Each worker reuses its claim buffers, polling timer, and lease-renewal goroutine and ticker across jobs:
+Start after registering webhook definitions and subscription routes:
 
 ```go
 if err := service.Start(); err != nil {
@@ -402,24 +437,24 @@ if err := service.Start(); err != nil {
 }
 ```
 
-Workers claim queued events and look up destinations. For each event, the service persists the resolved destination list before sending and iterates over it one destination at a time. Different events can be processed concurrently by the shared worker pool. Changes to subscriptions affect events whose destinations have not yet been resolved.
+Each worker reuses its delivery record, payload buffer, result record, and idle polling timer. It claims one delivery, sends its stored JSON using `fasthttp`, and finishes that claim before requesting another.
 
-Each HTTP attempt uses the registered webhook and `fasthttp` with the configured timeout. Successful destinations are recorded individually. Failed destinations are scheduled for retry without holding a worker asleep or preventing attempts to the other destinations. Retries reuse the stored payload and destination list.
+Service defaults are one worker, a 10-second timeout, five attempts, a one-second initial retry delay, and a 100-millisecond idle/error poll interval. `Timeout` bounds each claim call, HTTP attempt, and finish call. `PollInterval` controls how frequently idle workers check storage. An optional `OnError func(error)` observes storage/worker errors; it must be concurrency-safe and return promptly. Inspect stored outcomes for terminal HTTP delivery failures.
 
-`MaxAttempts` includes the initial attempt. Network failures, timeouts, HTTP `429`, and HTTP `5xx` responses are retried with increasing delays and jitter, honoring `Retry-After` when supplied. Invalid destinations, missing required tokens, and other unexpected HTTP statuses are recorded as permanent failures. Exhausted deliveries are retained as failed jobs for inspection.
+The service requests a lease lasting three operation timeouts plus one second, covering the claim call, HTTP attempt, and finish call without renewal. With the default timeout, that is 31 seconds. Implementations must enforce expiry using their storage clock. Long process pauses or a failure to persist a successful acknowledgment can still cause redelivery after expiry; receivers must recognize duplicate event IDs.
 
-Exponential backoff is capped at 24 hours; a longer `Retry-After` still takes precedence. An attempt is checkpointed before starting HTTP delivery so a process crash cannot reset the attempt counter. Destination lookup failures have their own attempt counter, bounded by the same `MaxAttempts`.
+`MaxAttempts` includes the current claim. Network failures, timeouts, HTTP `429`, and HTTP `5xx` responses retry with increasing delays and jitter while attempts remain. Backoff is capped at 24 hours; a longer `Retry-After` takes precedence. Invalid destinations, missing required tokens, other unexpected statuses, and exhausted attempts become permanent failures. A persistent claim counter prevents crashes from resetting the retry limit. If recovery claims a delivery whose counter already exceeds the limit, the service finishes it as failed without another HTTP request.
 
-The persistent queue interface supports atomic claims with expiring leases, recording the destination snapshot and per-destination progress, delayed retries, acknowledgment, and terminal failures. A process crash releases work through lease expiry. A crash after the receiver accepts an event but before progress is saved can result in another delivery, so receivers must recognize duplicate event IDs.
+Store errors leave the lease to expire so another worker can recover the delivery. Registered definitions must be present at startup; a delivery referencing an unknown definition is finished as failed. No database transaction spans an HTTP attempt.
 
-Destination lookup errors are retried without replacing them with an empty subscriber list. An empty successful lookup completes the event without HTTP delivery. Workers renew active leases, and queue updates are checked against the current lease owner so an expired claim cannot overwrite newer progress. Saved destination snapshots include tokens and must be protected as credentials. Token or URL changes affect snapshots resolved afterward; retries of existing snapshots use their saved credentials and destinations.
-
-Stop the service during application shutdown:
+Stop during application shutdown:
 
 ```go
 err := service.Close(shutdownCtx)
 ```
 
-`Close` stops accepting new events and claiming new jobs, then waits for active attempts up to the shutdown deadline. Pending deliveries remain in persistent storage. The shutdown context bounds how long the caller waits; it cannot cancel an in-flight `fasthttp` request. Those requests finish or reach their delivery timeout.
+`Close` stops accepting events and requesting new claims, then waits for active work up to the shutdown deadline. Already acquired claims are finished using an independent, bounded storage context. If shutdown races with a claim, the service releases it as pending without starting HTTP delivery. Pending work remains in storage for the next service instance.
 
-The shared service handles delivery orchestration. Direct `orderCreated.SendPtr(destination, &event, timeout)` remains available for applications that manage their own delivery loop.
+The shutdown context bounds the caller's wait and cannot cancel an in-flight `fasthttp` request. Those requests finish or reach their delivery timeout. The application owns the store's lifecycle and can close its database after the service has stopped.
+
+Direct `orderCreated.SendPtr(destination, &event, timeout)` remains available for applications that manage delivery themselves.

@@ -3,7 +3,6 @@ package webhook
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -17,15 +16,13 @@ import (
 
 // ServiceOptions configures the project's shared delivery service.
 type ServiceOptions struct {
-	Queue         Queue
-	Destinations  Destinations
-	Workers       int           // Defaults to 1.
-	Timeout       time.Duration // Per HTTP attempt and storage operation; defaults to 10 seconds.
-	MaxAttempts   int           // Includes the initial attempt; defaults to 5.
-	RetryDelay    time.Duration // Initial backoff; defaults to 1 second.
-	LeaseDuration time.Duration // Renewed while processing; defaults to 1 minute.
-	PollInterval  time.Duration // Idle/error polling interval; defaults to 100 milliseconds.
-	OnError       func(error)   // Optional storage/worker error observer; may be called concurrently.
+	Store        Store
+	Workers      int           // Defaults to 1.
+	Timeout      time.Duration // Per claim, HTTP attempt, and finish; defaults to 10 seconds.
+	MaxAttempts  int           // Includes the initial attempt; defaults to 5.
+	RetryDelay   time.Duration // Initial backoff; defaults to 1 second.
+	PollInterval time.Duration // Idle/error polling interval; defaults to 100 milliseconds.
+	OnError      func(error)   // Optional storage/worker error observer; may be called concurrently.
 }
 
 type definition struct {
@@ -35,26 +32,27 @@ type definition struct {
 }
 
 // Service owns one worker pool for all event definitions. Register definitions at
-// startup, before Start. Queue storage and subscriptions belong to the application.
+// startup, before Start. Storage and subscription fan-out belong to the application.
 type Service struct {
-	api         *papi.API
-	options     ServiceOptions
-	definitions map[string]definition
-	mu          sync.Mutex
-	started     bool
-	closed      bool
-	stop        context.Context
-	cancel      context.CancelFunc
-	wg          sync.WaitGroup
-	done        chan struct{}
-	publishers  sync.Pool
+	api           *papi.API
+	options       ServiceOptions
+	definitions   map[string]definition
+	mu            sync.Mutex
+	started       bool
+	closed        bool
+	stop          context.Context
+	cancel        context.CancelFunc
+	wg            sync.WaitGroup
+	done          chan struct{}
+	publishers    sync.Pool
+	leaseDuration time.Duration
 }
 
 func NewService(api *papi.API, options ServiceOptions) (*Service, error) {
-	if api == nil || options.Queue == nil || options.Destinations == nil {
-		return nil, fmt.Errorf("webhook service requires an API, queue and destination lookup")
+	if api == nil || options.Store == nil {
+		return nil, fmt.Errorf("webhook service requires an API and store")
 	}
-	if options.Workers < 0 || options.Timeout < 0 || options.MaxAttempts < 0 || options.RetryDelay < 0 || options.PollInterval < 0 || options.LeaseDuration < 0 {
+	if options.Workers < 0 || options.Timeout < 0 || options.MaxAttempts < 0 || options.RetryDelay < 0 || options.PollInterval < 0 {
 		return nil, fmt.Errorf("webhook service options must not be negative")
 	}
 	if options.Workers == 0 {
@@ -69,11 +67,9 @@ func NewService(api *papi.API, options ServiceOptions) (*Service, error) {
 	if options.RetryDelay == 0 {
 		options.RetryDelay = time.Second
 	}
-	if options.LeaseDuration == 0 {
-		options.LeaseDuration = time.Minute
-	}
-	if options.LeaseDuration < 3*time.Millisecond {
-		return nil, fmt.Errorf("webhook lease duration must be at least 3 milliseconds")
+	// A lease covers the claim, HTTP attempt, and final storage update, plus a margin.
+	if options.Timeout > (time.Duration(1<<63-1)-time.Second)/3 {
+		return nil, fmt.Errorf("webhook timeout is too large")
 	}
 	if options.PollInterval == 0 {
 		options.PollInterval = 100 * time.Millisecond
@@ -82,7 +78,8 @@ func NewService(api *papi.API, options ServiceOptions) (*Service, error) {
 	return &Service{
 		api: api, options: options, definitions: make(map[string]definition),
 		stop: ctx, cancel: cancel, done: make(chan struct{}),
-		publishers: sync.Pool{New: func() any { return new(publishBuffer) }},
+		publishers:    sync.Pool{New: func() any { return new(bytes.Buffer) }},
+		leaseDuration: 3*options.Timeout + time.Second,
 	}, nil
 }
 
@@ -133,17 +130,15 @@ func (service *Service) Publish(ctx context.Context, name string, payload any) e
 	service.wg.Add(1)
 	service.mu.Unlock()
 	defer service.wg.Done()
-	buffer := service.publishers.Get().(*publishBuffer)
+	buffer := service.publishers.Get().(*bytes.Buffer)
 	defer func() {
 		buffer.Reset()
-		buffer.job = Job{}
 		service.publishers.Put(buffer)
 	}()
-	if err := def.encode(&buffer.Buffer, payload); err != nil {
+	if err := def.encode(buffer, payload); err != nil {
 		return err
 	}
-	buffer.job = Job{ID: rand.Text(), Name: def.name, Payload: buffer.Bytes(), State: Pending}
-	return service.options.Queue.Enqueue(ctx, &buffer.job)
+	return service.options.Store.Enqueue(ctx, def.name, buffer.Bytes())
 }
 
 // Start launches the shared workers. Definitions cannot be added afterward.
@@ -182,231 +177,64 @@ func (service *Service) Close(ctx context.Context) error {
 	}
 }
 
-type publishBuffer struct {
-	bytes.Buffer
-	job Job
-}
-
-// One reusable set of buffers, idle timer and heartbeat goroutine per worker.
-// Per-operation timeout contexts remain necessary to bound backend calls.
-type worker struct {
-	service       *Service
-	job           Job
-	lease         Lease
-	idle          *time.Timer
-	watch         chan leaseWatch
-	watched       chan struct{}
-	heartbeatDone chan struct{}
-}
-
-type leaseWatch struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	lease  Lease
-}
-
-func newWorker(service *Service) *worker {
-	w := &worker{
-		service: service, idle: time.NewTimer(time.Hour), watch: make(chan leaseWatch),
-		watched: make(chan struct{}), heartbeatDone: make(chan struct{}),
-	}
-	w.idle.Stop()
-	go w.heartbeat()
-	return w
-}
-
-func (w *worker) close() {
-	w.idle.Stop()
-	close(w.watch)
-	<-w.heartbeatDone
-}
-
-func (w *worker) setWatch(watch leaseWatch) {
-	w.watch <- watch
-	<-w.watched
-}
-
-func (w *worker) heartbeat() {
-	defer close(w.heartbeatDone)
-	ticker := time.NewTicker(w.service.options.LeaseDuration / 3)
-	ticker.Stop()
-	defer ticker.Stop()
-	var active leaseWatch
-	for {
-		select {
-		case watch, ok := <-w.watch:
-			if !ok {
-				return
-			}
-			active = watch
-			if active.cancel == nil {
-				ticker.Stop()
-			} else {
-				ticker.Reset(w.service.options.LeaseDuration / 3)
-			}
-			w.watched <- struct{}{}
-		case <-ticker.C:
-			if active.cancel == nil {
-				continue
-			}
-			ctx, cancel := context.WithTimeout(active.ctx, min(w.service.options.Timeout, w.service.options.LeaseDuration/3))
-			err := w.service.options.Queue.Renew(ctx, active.lease, w.service.options.LeaseDuration)
-			cancel()
-			if err != nil {
-				if active.ctx.Err() == nil {
-					active.cancel()
-					w.service.report(err)
-				}
-				ticker.Stop()
-			}
-		}
-	}
-}
-
 func (service *Service) worker() {
 	defer service.wg.Done()
-	w := newWorker(service)
-	defer w.close()
+	var delivery Delivery
+	var result DeliveryResult
+	idle := time.NewTimer(time.Hour)
+	idle.Stop()
+	defer idle.Stop()
 	for service.stop.Err() == nil {
-		payload, deliveries := w.job.Payload[:0], w.job.Deliveries[:0]
-		clear(w.job.Deliveries)
-		w.job = Job{Payload: payload, Deliveries: deliveries}
-		w.lease = Lease{}
+		delivery = Delivery{Payload: delivery.Payload[:0]}
 		ctx, cancel := context.WithTimeout(service.stop, service.options.Timeout)
-		err := service.options.Queue.Claim(ctx, service.options.LeaseDuration, &w.job, &w.lease)
+		err := service.options.Store.Claim(ctx, service.leaseDuration, &delivery)
 		cancel()
 		if err == nil {
-			err = w.process()
+			err = service.process(&delivery, &result)
 		}
 		if err == nil {
 			continue
 		}
-		if !errors.Is(err, ErrNoJob) && service.stop.Err() == nil {
+		if !errors.Is(err, ErrNoDelivery) && service.stop.Err() == nil {
 			service.report(err)
 		}
-		w.idle.Reset(service.options.PollInterval)
+		idle.Reset(service.options.PollInterval)
 		select {
-		case <-w.idle.C:
+		case <-idle.C:
 		case <-service.stop.Done():
 		}
-		w.idle.Stop()
+		idle.Stop()
 	}
 }
 
-func (w *worker) checkpoint(ctx context.Context, index int, release bool) error {
-	storeCtx, cancel := context.WithTimeout(ctx, w.service.options.Timeout)
-	defer cancel()
-	if release {
-		return w.service.options.Queue.Release(storeCtx, w.lease, &w.job)
+func (service *Service) process(delivery *Delivery, result *DeliveryResult) error {
+	if delivery.ID == "" || delivery.ClaimToken == "" || delivery.Attempts < 1 {
+		return fmt.Errorf("invalid webhook store claim")
 	}
-	if index >= 0 {
-		return w.service.options.Queue.SaveDelivery(storeCtx, w.lease, index, &w.job.Deliveries[index])
-	}
-	return w.service.options.Queue.Save(storeCtx, w.lease, &w.job)
-}
-
-func (w *worker) process() error {
-	service, job, lease := w.service, &w.job, w.lease
-	if job.ID != lease.JobID || lease.Token == "" {
-		return fmt.Errorf("invalid webhook queue claim")
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	w.setWatch(leaseWatch{ctx: ctx, cancel: cancel, lease: lease})
-	defer func() { cancel(); w.setWatch(leaseWatch{}) }()
-	def, exists := service.definitions[job.Name]
-	if !exists {
-		job.State, job.LastError = Failed, "webhook definition is not registered"
-		return w.checkpoint(ctx, -1, true)
-	}
-	if !job.Resolved {
-		lookupCtx, lookupCancel := context.WithTimeout(ctx, service.options.Timeout)
-		job.Deliveries = job.Deliveries[:0]
-		var lookupErr error
-		for destination, err := range service.options.Destinations.List(lookupCtx, job.Name) {
-			if err != nil {
-				lookupErr = err
-				break
-			}
-			if destination == nil {
-				lookupErr = fmt.Errorf("nil webhook destination")
-				break
-			}
-			job.Deliveries = append(job.Deliveries, Delivery{Destination: *destination, State: Pending})
-		}
-		if lookupErr == nil {
-			lookupErr = lookupCtx.Err()
-		}
-		lookupCancel()
-		if lookupErr != nil {
-			// Never persist or deliver a partial destination snapshot.
-			clear(job.Deliveries)
-			job.Deliveries = job.Deliveries[:0]
-			job.LookupAttempts++
-			job.LastError = lookupErr.Error()
-			job.NextAttempt = time.Now().Add(service.retryDelay(job.LookupAttempts))
-			if job.LookupAttempts >= service.options.MaxAttempts {
-				job.State = Failed
-			}
-			return w.checkpoint(ctx, -1, true)
-		}
-		job.Resolved = true
-		job.LastError = ""
-		if err := w.checkpoint(ctx, -1, false); err != nil {
-			return err
-		}
-	}
-	for i := range job.Deliveries {
-		delivery := &job.Deliveries[i]
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if service.stop.Err() != nil {
-			break
-		}
-		if delivery.State != Pending || time.Now().Before(delivery.NextAttempt) {
-			continue
-		}
-		if delivery.Attempts >= service.options.MaxAttempts {
-			delivery.State = Failed
-			if delivery.LastError == "" {
-				delivery.LastError = "maximum delivery attempts reached"
-			}
-			continue
-		}
-		delivery.Attempts++
-		// Persist the attempt before HTTP so a crash cannot reset the attempt limit.
-		if err := w.checkpoint(ctx, i, false); err != nil {
-			return err
-		}
-		err := def.send(delivery.Destination, job.Payload, service.options.Timeout)
-		if err == nil {
-			delivery.State, delivery.LastError = Complete, ""
-		} else {
-			delivery.LastError = err.Error()
+	*result = DeliveryResult{State: Complete}
+	def, exists := service.definitions[delivery.Name]
+	switch {
+	case service.stop.Err() != nil:
+		// A claim acquired concurrently with shutdown must be released without sending.
+		result.State = Pending
+	case !exists:
+		result.State, result.LastError = Failed, "webhook definition is not registered"
+	case delivery.Attempts > service.options.MaxAttempts:
+		result.State, result.LastError = Failed, "maximum delivery attempts reached"
+	default:
+		if err := def.send(delivery.Destination, delivery.Payload, service.options.Timeout); err != nil {
+			result.State, result.LastError = Failed, err.Error()
 			retry, after := retryable(err)
 			if retry && delivery.Attempts < service.options.MaxAttempts {
-				delivery.NextAttempt = time.Now().Add(max(after, service.retryDelay(delivery.Attempts)))
-			} else {
-				delivery.State = Failed
+				result.State = Pending
+				result.NextAttempt = time.Now().Add(max(after, service.retryDelay(delivery.Attempts)))
 			}
 		}
-		if err := w.checkpoint(ctx, i, false); err != nil {
-			return err
-		}
 	}
-	job.State, job.NextAttempt = Complete, time.Time{}
-	for _, delivery := range job.Deliveries {
-		if delivery.State == Failed && job.State != Pending {
-			job.State = Failed
-		}
-		if delivery.State == Pending {
-			if job.State != Pending || delivery.NextAttempt.Before(job.NextAttempt) {
-				job.NextAttempt = delivery.NextAttempt
-			}
-			job.State = Pending
-		}
-	}
-	return w.checkpoint(ctx, -1, true)
+	// Finishing an acquired claim is independent of shutdown cancellation.
+	ctx, cancel := context.WithTimeout(context.Background(), service.options.Timeout)
+	defer cancel()
+	return service.options.Store.Finish(ctx, delivery, result)
 }
 
 func retryable(err error) (bool, time.Duration) {

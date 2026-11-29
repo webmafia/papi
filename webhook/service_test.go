@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"iter"
 	"sync"
 	"testing"
 	"time"
@@ -13,175 +12,107 @@ import (
 	"github.com/webmafia/papi/registry"
 )
 
-// A test-only storage adapter exercises the lease protocol; production storage is provided by callers.
-type memoryQueue struct {
-	mu            sync.Mutex
-	jobs          map[string]Job
-	leases        map[string]Lease
-	expiry        map[string]time.Time
-	serial        int
-	renewErr      error
-	renewed       chan struct{}
-	saveErr       error
-	fullSaves     int
-	progressSaves int
+// A test-only adapter; production storage and subscription lookup belong to callers.
+type storedDelivery struct {
+	delivery Delivery
+	result   DeliveryResult
+	expires  time.Time
 }
 
-func newMemoryQueue() *memoryQueue {
-	return &memoryQueue{jobs: make(map[string]Job), leases: make(map[string]Lease), expiry: make(map[string]time.Time)}
+type memoryStore struct {
+	mu           sync.Mutex
+	entries      map[string]*storedDelivery
+	destinations map[string][]papi.WebhookDestination
+	serial       int
+	enqueueErr   error
+	finishErr    error
 }
 
-func copyJob(job Job) Job {
-	job.Payload = append([]byte(nil), job.Payload...)
-	job.Deliveries = append([]Delivery(nil), job.Deliveries...)
-	return job
+func newMemoryStore() *memoryStore {
+	return &memoryStore{entries: make(map[string]*storedDelivery), destinations: make(map[string][]papi.WebhookDestination)}
 }
 
-func (q *memoryQueue) Enqueue(ctx context.Context, job *Job) error {
-	q.mu.Lock()
-	defer q.mu.Unlock()
+func (store *memoryStore) Enqueue(ctx context.Context, name string, payload []byte) error {
+	store.mu.Lock()
+	defer store.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	q.jobs[job.ID] = copyJob(*job)
+	if store.enqueueErr != nil {
+		return store.enqueueErr
+	}
+	// Copy once, as a database adapter could store one shared event payload.
+	body := append([]byte(nil), payload...)
+	for _, destination := range store.destinations[name] {
+		store.serial++
+		id := fmt.Sprint(store.serial)
+		store.entries[id] = &storedDelivery{
+			delivery: Delivery{ID: id, Name: name, Destination: destination, Payload: body},
+			result:   DeliveryResult{State: Pending},
+		}
+	}
 	return nil
 }
 
-func (q *memoryQueue) Claim(ctx context.Context, duration time.Duration, out *Job, outLease *Lease) error {
-	q.mu.Lock()
-	defer q.mu.Unlock()
+func (store *memoryStore) Claim(ctx context.Context, duration time.Duration, out *Delivery) error {
+	store.mu.Lock()
+	defer store.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	for id, job := range q.jobs {
-		if job.State == Pending && !time.Now().Before(job.NextAttempt) && !time.Now().Before(q.expiry[id]) {
-			q.serial++
-			lease := Lease{JobID: id, Token: fmt.Sprint(q.serial)}
-			q.leases[id], q.expiry[id] = lease, time.Now().Add(duration)
-			payload, deliveries := out.Payload[:0], out.Deliveries[:0]
-			*out = job
-			out.Payload = append(payload, job.Payload...)
-			out.Deliveries = append(deliveries, job.Deliveries...)
-			*outLease = lease
-			return nil
+	for _, entry := range store.entries {
+		if entry.result.State != Pending || time.Now().Before(entry.result.NextAttempt) || time.Now().Before(entry.expires) {
+			continue
 		}
+		store.serial++
+		entry.delivery.ClaimToken = fmt.Sprint(store.serial)
+		entry.delivery.Attempts++
+		entry.expires = time.Now().Add(duration)
+		payload := out.Payload[:0]
+		*out = entry.delivery
+		out.Payload = append(payload, entry.delivery.Payload...)
+		return nil
 	}
-	return ErrNoJob
+	return ErrNoDelivery
 }
 
-func claim(ctx context.Context, q Queue, duration time.Duration) (Job, Lease, error) {
-	var job Job
-	var lease Lease
-	err := q.Claim(ctx, duration, &job, &lease)
-	return job, lease, err
-}
-
-func (q *memoryQueue) owned(ctx context.Context, lease Lease) error {
+func (store *memoryStore) Finish(ctx context.Context, delivery *Delivery, result *DeliveryResult) error {
+	store.mu.Lock()
+	defer store.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if q.leases[lease.JobID] != lease || !time.Now().Before(q.expiry[lease.JobID]) {
+	entry := store.entries[delivery.ID]
+	if entry == nil || entry.delivery.ClaimToken != delivery.ClaimToken || !time.Now().Before(entry.expires) {
 		return ErrLeaseLost
 	}
+	if store.finishErr != nil {
+		return store.finishErr
+	}
+	entry.result = *result
+	entry.delivery.ClaimToken = ""
+	entry.expires = time.Time{}
 	return nil
 }
 
-func (q *memoryQueue) Save(ctx context.Context, lease Lease, job *Job) error {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if err := q.owned(ctx, lease); err != nil {
-		return err
+func (store *memoryStore) snapshot() map[string]storedDelivery {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	entries := make(map[string]storedDelivery, len(store.entries))
+	for id, entry := range store.entries {
+		copy := *entry
+		copy.delivery.Payload = append([]byte(nil), entry.delivery.Payload...)
+		entries[id] = copy
 	}
-	if q.saveErr != nil {
-		return q.saveErr
-	}
-	q.jobs[job.ID] = copyJob(*job)
-	q.fullSaves++
-	return nil
+	return entries
 }
 
-func (q *memoryQueue) SaveDelivery(ctx context.Context, lease Lease, index int, delivery *Delivery) error {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if err := q.owned(ctx, lease); err != nil {
-		return err
-	}
-	if q.saveErr != nil {
-		return q.saveErr
-	}
-	q.jobs[lease.JobID].Deliveries[index] = *delivery
-	q.progressSaves++
-	return nil
-}
-
-func (q *memoryQueue) Renew(ctx context.Context, lease Lease, duration time.Duration) error {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if q.renewed != nil {
-		close(q.renewed)
-		q.renewed = nil
-	}
-	if q.renewErr != nil {
-		delete(q.leases, lease.JobID)
-		delete(q.expiry, lease.JobID)
-		return q.renewErr
-	}
-	if err := q.owned(ctx, lease); err != nil {
-		return err
-	}
-	q.expiry[lease.JobID] = time.Now().Add(duration)
-	return nil
-}
-
-func (q *memoryQueue) Release(ctx context.Context, lease Lease, job *Job) error {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if err := q.owned(ctx, lease); err != nil {
-		return err
-	}
-	q.jobs[job.ID] = copyJob(*job)
-	delete(q.leases, job.ID)
-	delete(q.expiry, job.ID)
-	return nil
-}
-
-func (q *memoryQueue) snapshot() Job {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	for _, job := range q.jobs {
-		return copyJob(job)
-	}
-	return Job{}
-}
-
-func (q *memoryQueue) ready() {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	for id, job := range q.jobs {
-		job.NextAttempt = time.Time{}
-		for i := range job.Deliveries {
-			job.Deliveries[i].NextAttempt = time.Time{}
-		}
-		q.jobs[id] = job
-	}
-}
-
-type destinationsFunc func(context.Context, string) ([]papi.WebhookDestination, error)
-
-func (f destinationsFunc) List(ctx context.Context, name string) iter.Seq2[*papi.WebhookDestination, error] {
-	return func(yield func(*papi.WebhookDestination, error) bool) {
-		destinations, err := f(ctx, name)
-		if err != nil {
-			yield(nil, err)
-			return
-		}
-		var destination papi.WebhookDestination
-		for _, value := range destinations {
-			destination = value
-			if !yield(&destination, nil) {
-				return
-			}
-		}
+func (store *memoryStore) ready() {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	for _, entry := range store.entries {
+		entry.result.NextAttempt = time.Time{}
+		entry.expires = time.Time{}
 	}
 }
 
@@ -189,63 +120,51 @@ type event struct {
 	IDs []string `json:"ids"`
 }
 
-func testService(t *testing.T, q Queue, lookup Destinations) *Service {
+func testService(t *testing.T, store Store) *Service {
 	t.Helper()
 	api, err := papi.NewAPI(registry.NewRegistry())
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := NewService(api, ServiceOptions{Queue: q, Destinations: lookup, PollInterval: time.Millisecond})
+	service, err := NewService(api, ServiceOptions{Store: store, PollInterval: time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := NewWebhook(s, event{}, papi.WebhookOptions{Name: "event"}); err != nil {
+	if err := NewWebhook(service, event{}, papi.WebhookOptions{Name: "event"}); err != nil {
 		t.Fatal(err)
 	}
-	return s
+	return service
 }
 
-func processJob(s *Service, job Job, lease Lease) error {
-	w := newWorker(s)
-	defer w.close()
-	w.job, w.lease = job, lease
-	return w.process()
-}
-
-func processNext(t *testing.T, s *Service) {
+func processNext(t *testing.T, service *Service) Delivery {
 	t.Helper()
-	job, lease, err := claim(context.Background(), s.options.Queue, s.options.LeaseDuration)
-	if err != nil {
+	var delivery Delivery
+	if err := service.options.Store.Claim(context.Background(), service.leaseDuration, &delivery); err != nil {
 		t.Fatal(err)
 	}
-	if err := processJob(s, job, lease); err != nil {
+	var result DeliveryResult
+	if err := service.process(&delivery, &result); err != nil {
 		t.Fatal(err)
 	}
+	return delivery
 }
 
 func TestServiceRetriesAndRestart(t *testing.T) {
-	q := newMemoryQueue()
-	lookups := 0
-	s := testService(t, q, destinationsFunc(func(context.Context, string) ([]papi.WebhookDestination, error) {
-		lookups++
-		return []papi.WebhookDestination{{URL: "a"}, {URL: "b"}, {URL: "c"}}, nil
-	}))
+	store := newMemoryStore()
+	store.destinations["event"] = []papi.WebhookDestination{{URL: "a"}, {URL: "b"}, {URL: "c"}}
+	service := testService(t, store)
 	payload := event{IDs: []string{"original"}}
-	if err := s.Publish(context.Background(), "event", &payload); err != nil {
+	if err := service.Publish(context.Background(), "event", &payload); err != nil {
 		t.Fatal(err)
 	}
 	payload.IDs[0] = "changed"
-	if err := s.Publish(context.Background(), "unknown", payload); err == nil {
-		t.Fatal("unknown event accepted")
-	}
-	if err := s.Publish(context.Background(), "event", "wrong type"); err == nil {
-		t.Fatal("wrong payload type accepted")
-	}
+	// Subscribers are selected atomically during enqueue, not when a worker runs.
+	store.destinations["event"] = []papi.WebhookDestination{{URL: "new"}}
 	calls := make(map[string]int)
 	send := func(destination papi.WebhookDestination, body []byte, timeout time.Duration) error {
 		calls[destination.URL]++
-		if string(body) != `{"ids":["original"]}` || timeout != s.options.Timeout {
-			t.Errorf("incorrect persistent delivery: %s", body)
+		if string(body) != `{"ids":["original"]}` || timeout != service.options.Timeout {
+			t.Errorf("incorrect persistent payload: %s", body)
 		}
 		switch destination.URL {
 		case "b":
@@ -257,206 +176,189 @@ func TestServiceRetriesAndRestart(t *testing.T) {
 		}
 		return nil
 	}
-	def := s.definitions["event"]
+	def := service.definitions["event"]
 	def.send = send
-	s.definitions["event"] = def
-	processNext(t, s)
-	job := q.snapshot()
-	if job.State != Pending || !job.Resolved || job.Deliveries[0].State != Complete || job.Deliveries[2].State != Failed {
-		t.Fatalf("incorrect destination progress: %+v", job)
+	service.definitions["event"] = def
+	for i := 0; i < 3; i++ {
+		processNext(t, service)
 	}
-	if time.Until(job.NextAttempt) < 59*time.Minute {
-		t.Fatal("Retry-After was not honored")
+	retryID := ""
+	for id, entry := range store.snapshot() {
+		switch entry.delivery.Destination.URL {
+		case "a":
+			if entry.result.State != Complete {
+				t.Fatal("successful destination not completed")
+			}
+		case "b":
+			retryID = id
+			if entry.result.State != Pending || time.Until(entry.result.NextAttempt) < 59*time.Minute {
+				t.Fatal("Retry-After not honored")
+			}
+		case "c":
+			if entry.result.State != Failed {
+				t.Fatal("permanent failure was retried")
+			}
+		}
 	}
-	if _, _, err := claim(context.Background(), q, time.Minute); !errors.Is(err, ErrNoJob) {
-		t.Fatal("delayed retry was claimed early")
+	var delivery Delivery
+	if err := store.Claim(context.Background(), time.Minute, &delivery); !errors.Is(err, ErrNoDelivery) {
+		t.Fatal("retry claimed early")
 	}
-	// Recreate the service against the same persisted jobs. Do not look up a new snapshot.
-	restarted := testService(t, q, destinationsFunc(func(context.Context, string) ([]papi.WebhookDestination, error) {
-		t.Error("destinations were resolved again after restart")
-		return nil, errors.New("lookup must not run")
-	}))
+	restarted := testService(t, store)
 	def = restarted.definitions["event"]
 	def.send = send
 	restarted.definitions["event"] = def
-	q.ready()
-	processNext(t, restarted)
-	if job = q.snapshot(); job.State != Failed || job.Deliveries[1].State != Complete || job.Deliveries[1].Attempts != 2 {
-		t.Fatalf("incorrect terminal result: %+v", job)
+	store.ready()
+	retried := processNext(t, restarted)
+	if retried.ID != retryID || retried.Attempts != 2 {
+		t.Fatal("retry identity or attempt count changed")
 	}
-	if q.fullSaves != 1 || q.progressSaves != 8 {
-		t.Fatalf("delivery progress rewrote snapshots: full=%d, progress=%d", q.fullSaves, q.progressSaves)
+	if store.snapshot()[retryID].result.State != Complete {
+		t.Fatal("retry did not complete")
 	}
-	if calls["a"] != 1 || calls["b"] != 2 || calls["c"] != 1 || lookups != 1 {
-		t.Fatalf("successful/permanent deliveries were retried: %v", calls)
+	if calls["a"] != 1 || calls["b"] != 2 || calls["c"] != 1 || calls["new"] != 0 {
+		t.Fatalf("unexpected fan-out or retries: %v", calls)
 	}
 }
 
-type destinationSequence iter.Seq2[*papi.WebhookDestination, error]
-
-func (sequence destinationSequence) List(context.Context, string) iter.Seq2[*papi.WebhookDestination, error] {
-	return iter.Seq2[*papi.WebhookDestination, error](sequence)
-}
-
-func TestServiceDiscardsPartialDestinationSequence(t *testing.T) {
-	q := newMemoryQueue()
-	s := testService(t, q, destinationSequence(func(yield func(*papi.WebhookDestination, error) bool) {
-		var destination = papi.WebhookDestination{URL: "first"}
-		if !yield(&destination, nil) {
-			return
-		}
-		yield(nil, errors.New("cursor failed halfway"))
-	}))
-	if err := s.Publish(context.Background(), "event", &event{}); err != nil {
+func TestServicePublishFailures(t *testing.T) {
+	store := newMemoryStore()
+	service := testService(t, store)
+	if err := service.Publish(context.Background(), "unknown", &event{}); err == nil {
+		t.Fatal("unknown event accepted")
+	}
+	if err := service.Publish(context.Background(), "event", "wrong type"); err == nil {
+		t.Fatal("wrong payload type accepted")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := service.Publish(ctx, "event", &event{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("enqueue context ignored: %v", err)
+	}
+	store.enqueueErr = errors.New("storage unavailable")
+	if err := service.Publish(context.Background(), "event", &event{}); !errors.Is(err, store.enqueueErr) {
+		t.Fatalf("enqueue error ignored: %v", err)
+	}
+	store.enqueueErr = nil
+	if err := service.Publish(context.Background(), "event", &event{}); err != nil {
 		t.Fatal(err)
 	}
-	processNext(t, s)
-	job := q.snapshot()
-	if job.Resolved || len(job.Deliveries) != 0 || job.State != Pending || job.LookupAttempts != 1 {
-		t.Fatalf("partial snapshot was retained: %+v", job)
+	if len(store.snapshot()) != 0 {
+		t.Fatal("empty subscription set queued deliveries")
 	}
 }
 
-func TestWorkerReusesClaimStorage(t *testing.T) {
-	q := newMemoryQueue()
-	s := testService(t, q, destinationsFunc(func(context.Context, string) ([]papi.WebhookDestination, error) {
-		return []papi.WebhookDestination{{URL: "destination"}}, nil
-	}))
-	def := s.definitions["event"]
+func TestServiceAttemptsAndStaleClaims(t *testing.T) {
+	store := newMemoryStore()
+	store.destinations["event"] = []papi.WebhookDestination{{URL: "a"}}
+	service := testService(t, store)
+	if err := service.Publish(context.Background(), "event", &event{}); err != nil {
+		t.Fatal(err)
+	}
+	var first, second Delivery
+	if err := store.Claim(context.Background(), service.leaseDuration, &first); err != nil {
+		t.Fatal(err)
+	}
+	store.ready() // Simulate expiry after the first worker crashes.
+	if err := store.Claim(context.Background(), service.leaseDuration, &second); err != nil {
+		t.Fatal(err)
+	}
+	if first.ID != second.ID || first.ClaimToken == second.ClaimToken || second.Attempts != 2 {
+		t.Fatal("claim identity or persistent attempts incorrect")
+	}
+	if err := store.Finish(context.Background(), &first, &DeliveryResult{State: Complete}); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("stale completion accepted: %v", err)
+	}
+	def := service.definitions["event"]
 	def.send = func(papi.WebhookDestination, []byte, time.Duration) error { return nil }
-	s.definitions["event"] = def
-	for i := 0; i < 2; i++ {
-		if err := s.Publish(context.Background(), "event", &event{IDs: []string{"event"}}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	w := newWorker(s)
-	defer w.close()
-	payload := make([]byte, 128)
-	deliveries := make([]Delivery, 4)
-	w.job.Payload, w.job.Deliveries = payload[:0], deliveries[:0]
-	for i := 0; i < 2; i++ {
-		if err := q.Claim(context.Background(), time.Minute, &w.job, &w.lease); err != nil {
-			t.Fatal(err)
-		}
-		if err := w.process(); err != nil {
-			t.Fatal(err)
-		}
-		if &w.job.Payload[0] != &payload[0] || &w.job.Deliveries[0] != &deliveries[0] {
-			t.Fatal("claim or destination lookup discarded reusable worker storage")
-		}
-	}
-}
-
-type discardQueue struct{ Queue }
-
-func (discardQueue) Enqueue(context.Context, *Job) error { return nil }
-
-func BenchmarkPublishPointer(b *testing.B) {
-	type payload struct {
-		ID      string     `json:"id"`
-		Padding [8192]byte `json:"-"`
-	}
-	api, err := papi.NewAPI(registry.NewRegistry())
-	if err != nil {
-		b.Fatal(err)
-	}
-	s, err := NewService(api, ServiceOptions{
-		Queue: discardQueue{},
-		Destinations: destinationsFunc(func(context.Context, string) ([]papi.WebhookDestination, error) {
-			return nil, nil
-		}),
-	})
-	if err != nil {
-		b.Fatal(err)
-	}
-	if err := NewWebhook(s, payload{}, papi.WebhookOptions{Name: "benchmark"}); err != nil {
-		b.Fatal(err)
-	}
-	value := payload{ID: "event"}
-	ctx := context.Background()
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		if err := s.Publish(ctx, "benchmark", &value); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
-func TestServiceLookupFailure(t *testing.T) {
-	q := newMemoryQueue()
-	lookups := 0
-	s := testService(t, q, destinationsFunc(func(context.Context, string) ([]papi.WebhookDestination, error) {
-		lookups++
-		if lookups == 1 {
-			return nil, errors.New("database unavailable")
-		}
-		return nil, nil
-	}))
-	if err := s.Publish(context.Background(), "event", event{}); err != nil {
+	service.definitions["event"] = def
+	var result DeliveryResult
+	if err := service.process(&second, &result); err != nil {
 		t.Fatal(err)
 	}
-	processNext(t, s)
-	if job := q.snapshot(); job.Resolved || job.State != Pending || job.LookupAttempts != 1 {
-		t.Fatalf("lookup failure lost work: %+v", job)
-	}
-	q.ready()
-	processNext(t, s)
-	if job := q.snapshot(); !job.Resolved || job.State != Complete || len(job.Deliveries) != 0 {
-		t.Fatalf("empty destination list was not completed: %+v", job)
+	if store.snapshot()[second.ID].result.State != Complete {
+		t.Fatal("current claim did not complete")
 	}
 }
 
-func TestServiceLeaseLoss(t *testing.T) {
-	q := newMemoryQueue()
-	renewed := make(chan struct{})
-	q.renewed, q.renewErr = renewed, ErrLeaseLost
-	s := testService(t, q, destinationsFunc(func(context.Context, string) ([]papi.WebhookDestination, error) {
-		return []papi.WebhookDestination{{URL: "a"}}, nil
-	}))
-	s.options.LeaseDuration = 30 * time.Millisecond
-	def := s.definitions["event"]
+func TestServiceAttemptLimit(t *testing.T) {
+	store := newMemoryStore()
+	store.destinations["event"] = []papi.WebhookDestination{{URL: "a"}}
+	service := testService(t, store)
+	service.options.MaxAttempts = 1
+	calls := 0
+	def := service.definitions["event"]
 	def.send = func(papi.WebhookDestination, []byte, time.Duration) error {
-		<-renewed
-		return nil
+		calls++
+		return errors.New("network error")
 	}
-	s.definitions["event"] = def
-	if err := s.Publish(context.Background(), "event", event{}); err != nil {
+	service.definitions["event"] = def
+	if err := service.Publish(context.Background(), "event", &event{}); err != nil {
 		t.Fatal(err)
 	}
-	job, lease, err := claim(context.Background(), q, time.Second)
-	if err != nil {
+	processNext(t, service)
+	// A crash after the final claim must not reset the persistent attempt limit.
+	if err := service.Publish(context.Background(), "event", &event{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := processJob(s, job, lease); err == nil {
-		t.Fatal("lease loss was ignored")
+	var crashed Delivery
+	if err := store.Claim(context.Background(), service.leaseDuration, &crashed); err != nil {
+		t.Fatal(err)
 	}
-	if q.snapshot().Deliveries[0].State != Pending {
-		t.Fatal("progress was committed after losing the lease")
+	store.ready()
+	delivery := processNext(t, service)
+	if delivery.Attempts != 2 || calls != 1 {
+		t.Fatal("attempt limit not enforced after crash")
+	}
+	for _, entry := range store.snapshot() {
+		if entry.result.State != Failed {
+			t.Fatal("exhausted delivery not retained as failed")
+		}
+	}
+}
+
+func TestServiceFinishFailure(t *testing.T) {
+	store := newMemoryStore()
+	store.destinations["event"] = []papi.WebhookDestination{{URL: "a"}}
+	service := testService(t, store)
+	def := service.definitions["event"]
+	def.send = func(papi.WebhookDestination, []byte, time.Duration) error { return nil }
+	service.definitions["event"] = def
+	if err := service.Publish(context.Background(), "event", &event{}); err != nil {
+		t.Fatal(err)
+	}
+	var delivery Delivery
+	if err := store.Claim(context.Background(), service.leaseDuration, &delivery); err != nil {
+		t.Fatal(err)
+	}
+	store.finishErr = errors.New("storage unavailable")
+	var result DeliveryResult
+	if err := service.process(&delivery, &result); !errors.Is(err, store.finishErr) {
+		t.Fatalf("Finish error ignored: %v", err)
+	}
+	if store.snapshot()[delivery.ID].result.State != Pending {
+		t.Fatal("failed completion lost pending work")
+	}
+	store.finishErr = nil
+	store.ready()
+	processNext(t, service)
+	if store.snapshot()[delivery.ID].result.State != Complete {
+		t.Fatal("failed completion could not be recovered")
 	}
 }
 
 func TestServiceShutdown(t *testing.T) {
-	q := newMemoryQueue()
-	s := testService(t, q, destinationsFunc(func(context.Context, string) ([]papi.WebhookDestination, error) {
-		return []papi.WebhookDestination{{URL: "a"}, {URL: "b"}}, nil
-	}))
+	store := newMemoryStore()
+	store.destinations["event"] = []papi.WebhookDestination{{URL: "a"}, {URL: "b"}}
+	service := testService(t, store)
 	started, finish := make(chan struct{}), make(chan struct{})
-	def := s.definitions["event"]
-	def.send = func(destination papi.WebhookDestination, _ []byte, _ time.Duration) error {
-		if destination.URL != "a" {
-			t.Error("new delivery started during shutdown")
-		}
-		close(started)
-		<-finish
-		return nil
-	}
-	s.definitions["event"] = def
-	if err := s.Publish(context.Background(), "event", event{}); err != nil {
+	def := service.definitions["event"]
+	def.send = func(papi.WebhookDestination, []byte, time.Duration) error { close(started); <-finish; return nil }
+	service.definitions["event"] = def
+	if err := service.Publish(context.Background(), "event", &event{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Start(); err != nil {
+	if err := service.Start(); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -464,21 +366,125 @@ func TestServiceShutdown(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("worker did not start")
 	}
+	if err := NewWebhook(service, event{}, papi.WebhookOptions{Name: "late"}); err == nil {
+		t.Fatal("definition registered after Start")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
 	defer cancel()
-	if err := s.Close(ctx); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("Close did not respect the wait deadline: %v", err)
+	if err := service.Close(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Close ignored deadline: %v", err)
 	}
-	if err := s.Publish(context.Background(), "event", event{}); err == nil {
+	if err := service.Publish(context.Background(), "event", &event{}); err == nil {
 		t.Fatal("closed service accepted work")
 	}
 	close(finish)
-	if err := s.Close(context.Background()); err != nil {
+	if err := service.Close(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	job := q.snapshot()
-	if job.State != Pending || job.Deliveries[0].State != Complete || job.Deliveries[1].Attempts != 0 {
-		t.Fatalf("shutdown lost pending work: %+v", job)
+	complete, pending := 0, 0
+	for _, entry := range store.snapshot() {
+		switch entry.result.State {
+		case Complete:
+			complete++
+		case Pending:
+			pending++
+			if entry.delivery.Attempts != 0 {
+				t.Fatal("worker claimed additional work during shutdown")
+			}
+		}
+	}
+	if complete != 1 || pending != 1 {
+		t.Fatal("shutdown lost delivery progress")
+	}
+}
+
+func TestServiceReleasesClaimDuringShutdown(t *testing.T) {
+	store := newMemoryStore()
+	store.destinations["event"] = []papi.WebhookDestination{{URL: "a"}}
+	service := testService(t, store)
+	if err := service.Publish(context.Background(), "event", &event{}); err != nil {
+		t.Fatal(err)
+	}
+	var delivery Delivery
+	if err := store.Claim(context.Background(), service.leaseDuration, &delivery); err != nil {
+		t.Fatal(err)
+	}
+	service.cancel()
+	var result DeliveryResult
+	if err := service.process(&delivery, &result); err != nil {
+		t.Fatal(err)
+	}
+	entry := store.snapshot()[delivery.ID]
+	if entry.result.State != Pending || !entry.expires.IsZero() {
+		t.Fatal("claim acquired during shutdown was not released")
+	}
+}
+
+func TestServiceReusesClaimStorage(t *testing.T) {
+	store := newMemoryStore()
+	store.destinations["event"] = []papi.WebhookDestination{{URL: "a"}, {URL: "b"}}
+	service := testService(t, store)
+	def := service.definitions["event"]
+	def.send = func(papi.WebhookDestination, []byte, time.Duration) error { return nil }
+	service.definitions["event"] = def
+	if err := service.Publish(context.Background(), "event", &event{IDs: []string{"event"}}); err != nil {
+		t.Fatal(err)
+	}
+	payload := make([]byte, 128)
+	delivery := Delivery{Payload: payload[:0]}
+	var result DeliveryResult
+	for i := 0; i < 2; i++ {
+		if err := store.Claim(context.Background(), service.leaseDuration, &delivery); err != nil {
+			t.Fatal(err)
+		}
+		if &delivery.Payload[0] != &payload[0] {
+			t.Fatal("claim discarded reusable payload buffer")
+		}
+		if err := service.process(&delivery, &result); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestServiceSharedWorkers(t *testing.T) {
+	store := newMemoryStore()
+	for i := 0; i < 32; i++ {
+		store.destinations["event"] = append(store.destinations["event"], papi.WebhookDestination{URL: fmt.Sprint(i)})
+	}
+	service := testService(t, store)
+	service.options.Workers = 4
+	var mu sync.Mutex
+	calls := make(map[string]int)
+	done := make(chan struct{})
+	def := service.definitions["event"]
+	def.send = func(destination papi.WebhookDestination, _ []byte, _ time.Duration) error {
+		mu.Lock()
+		defer mu.Unlock()
+		calls[destination.URL]++
+		if len(calls) == 32 {
+			close(done)
+		}
+		return nil
+	}
+	service.definitions["event"] = def
+	if err := service.Publish(context.Background(), "event", &event{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.Start(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("workers did not drain deliveries")
+	}
+	if err := service.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range store.snapshot() {
+		if entry.result.State != Complete || entry.delivery.Attempts != 1 || calls[entry.delivery.Destination.URL] != 1 {
+			t.Fatal("concurrent workers duplicated or lost a delivery")
+		}
 	}
 }
 
@@ -498,67 +504,35 @@ func TestRetryClassification(t *testing.T) {
 			t.Errorf("retryable(%v) = %v", tc.err, retry)
 		}
 	}
-	q := newMemoryQueue()
-	s := testService(t, q, destinationsFunc(func(context.Context, string) ([]papi.WebhookDestination, error) { return nil, nil }))
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if err := s.Publish(ctx, "event", event{}); !errors.Is(err, context.Canceled) {
-		t.Fatalf("enqueue context ignored: %v", err)
-	}
-	if q.snapshot().ID != "" {
-		t.Fatal("canceled enqueue persisted a job")
-	}
 }
 
-func TestServiceCheckpointAndAttemptLimit(t *testing.T) {
-	q := newMemoryQueue()
-	s := testService(t, q, destinationsFunc(func(context.Context, string) ([]papi.WebhookDestination, error) {
-		return []papi.WebhookDestination{{URL: "a"}}, nil
-	}))
-	s.options.MaxAttempts = 1
-	calls := 0
-	def := s.definitions["event"]
-	def.send = func(papi.WebhookDestination, []byte, time.Duration) error {
-		calls++
-		return errors.New("network error")
+type discardStore struct{ Store }
+
+func (discardStore) Enqueue(context.Context, string, []byte) error { return nil }
+
+func BenchmarkPublishPointer(b *testing.B) {
+	type payload struct {
+		ID      string     `json:"id"`
+		Padding [8192]byte `json:"-"`
 	}
-	s.definitions["event"] = def
-	if err := s.Publish(context.Background(), "event", event{}); err != nil {
-		t.Fatal(err)
-	}
-	job, lease, err := claim(context.Background(), q, time.Minute)
+	api, err := papi.NewAPI(registry.NewRegistry())
 	if err != nil {
-		t.Fatal(err)
+		b.Fatal(err)
 	}
-	q.saveErr = errors.New("checkpoint unavailable")
-	if err := processJob(s, job, lease); err == nil || calls != 0 {
-		t.Fatal("HTTP delivery proceeded without a durable snapshot")
+	service, err := NewService(api, ServiceOptions{Store: discardStore{}})
+	if err != nil {
+		b.Fatal(err)
 	}
-	q.saveErr = nil
-	if err := processJob(s, job, lease); err != nil {
-		t.Fatal(err)
+	if err := NewWebhook(service, payload{}, papi.WebhookOptions{Name: "benchmark"}); err != nil {
+		b.Fatal(err)
 	}
-	if result := q.snapshot(); result.State != Failed || result.Deliveries[0].Attempts != 1 || calls != 1 {
-		t.Fatalf("attempt limit not enforced: %+v", result)
-	}
-}
-
-func TestServiceImmediateDestinationIsNotDelayed(t *testing.T) {
-	q := newMemoryQueue()
-	s := testService(t, q, destinationsFunc(func(context.Context, string) ([]papi.WebhookDestination, error) { return nil, nil }))
-	// Shutdown leaves both destinations pending; the ready one must remain immediately claimable.
-	s.cancel()
-	if err := q.Enqueue(context.Background(), &Job{
-		ID: "job", Name: "event", State: Pending, Resolved: true,
-		Deliveries: []Delivery{
-			{State: Pending},
-			{State: Pending, NextAttempt: time.Now().Add(time.Hour)},
-		},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	processNext(t, s)
-	if !q.snapshot().NextAttempt.IsZero() {
-		t.Fatal("a future retry delayed an immediately ready destination")
+	value := payload{ID: "event"}
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := service.Publish(ctx, "benchmark", &value); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
