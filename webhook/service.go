@@ -144,12 +144,19 @@ func (service *Service) Publish(ctx context.Context, name string, payload any) e
 	if err := service.options.Store.Enqueue(ctx, def.name, buffer.Bytes()); err != nil {
 		return err
 	}
-	// Coalesce wakeups, and notify only after storage has accepted the event.
+	service.Signal()
+	return nil
+}
+
+// Signal wakes the dispatcher to check for ready deliveries. Call it after
+// committing deliveries through application-owned storage. It does not enqueue
+// data or wait for delivery; concurrent notifications are nonblocking and coalesced.
+// Startup and recovery checks discover committed work even if Signal is missed.
+func (service *Service) Signal() {
 	select {
 	case service.wake <- struct{}{}:
 	default:
 	}
-	return nil
 }
 
 // Start launches the shared workers. Definitions cannot be added afterward.

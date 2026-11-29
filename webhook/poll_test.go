@@ -205,6 +205,50 @@ func TestPublishWakeDuringClaim(t *testing.T) {
 	}
 }
 
+func TestSignalCommittedDeliveries(t *testing.T) {
+	memory := newMemoryStore()
+	memory.destinations["event"] = []papi.WebhookDestination{{URL: "a"}}
+	store := &pausedClaimStore{Store: memory, started: make(chan struct{}), resume: make(chan struct{})}
+	service := testService(t, store)
+	service.options.PollInterval = time.Hour
+	delivered := make(chan struct{}, 1)
+	def := service.definitions["event"]
+	def.send = func(papi.WebhookDestination, []byte, time.Duration) error { delivered <- struct{}{}; return nil }
+	service.definitions["event"] = def
+	if err := service.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close(context.Background())
+	select {
+	case <-store.started:
+	case <-time.After(time.Second):
+		t.Fatal("startup claim did not run")
+	}
+	// Commit through application-owned storage without calling Publish.
+	if err := memory.Enqueue(context.Background(), "event", []byte(`{"ids":[]}`)); err != nil {
+		t.Fatal(err)
+	}
+	// The dispatcher is blocked in Claim: repeated concurrent signals must not block.
+	var callers sync.WaitGroup
+	for i := 0; i < 100; i++ {
+		callers.Add(1)
+		go func() { defer callers.Done(); service.Signal() }()
+	}
+	signaled := make(chan struct{})
+	go func() { callers.Wait(); close(signaled) }()
+	select {
+	case <-signaled:
+	case <-time.After(time.Second):
+		t.Fatal("concurrent signals blocked")
+	}
+	close(store.resume)
+	select {
+	case <-delivered:
+	case <-time.After(time.Second):
+		t.Fatal("signal did not dispatch committed delivery")
+	}
+}
+
 func TestPollerRetryDeadlines(t *testing.T) {
 	memory := newMemoryStore()
 	memory.destinations["event"] = []papi.WebhookDestination{{URL: "a"}, {URL: "b"}}

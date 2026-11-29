@@ -97,6 +97,25 @@ The dispatcher checks storage immediately on startup. After `Publish` successful
 
 The recovery timer starts when draining stops because a claim returns `ErrNoDelivery` or an error. It waits one minute by default before checking again, covering persisted work, expired leases, and events stored by other processes. The timer is stopped while draining and restarts afterward, so a recovery check does not immediately follow a publish-triggered check. Retries scheduled by this service use a separate timer to wake the same dispatcher when due, without putting workers to sleep. After a restart, future retries are discovered by recovery polling once they become eligible.
 
+### Queueing deliveries in an application transaction
+
+Use `service.Signal()` when your application queues deliveries in the same transaction as a business change. This is a **transactional outbox**: the business change, event, and delivery records commit together, preventing committed changes from losing their notifications and rolled-back changes from producing them. Commit that transaction first, then signal the dispatcher:
+
+```go
+// Application-defined storage method: update the order, store the event,
+// resolve subscribers, and queue deliveries in one transaction. Commit before returning.
+if err := store.UpdateOrderAndQueueDeliveries(ctx, &order, &event); err != nil {
+    return err
+}
+service.Signal()
+```
+
+The committed delivery records serve as the outbox, and Papi consumes them directly through `Store.Claim`; no separate outbox-forwarding process is needed. The application must store valid JSON matching a registered webhook definition and delivery records compatible with its `Store.Claim` and `Store.Finish` implementations. This bypasses `Publish` and `Store.Enqueue`; do not also publish the same event. The `Store` interface remains unchanged, and `Publish` remains available for service-managed encoding and enqueueing.
+
+`Signal` is a nonblocking wakeup hint, safe for concurrent callers; overlapping notifications are combined. It neither stores data nor waits for claiming or delivery. The dispatcher drains ready work as workers become available. If the application crashes after committing but before signaling, startup and recovery checks still discover the deliveries. A signal only wakes this service instance; other instances discover shared work through their own checks. Signaling does not start or restart a stopped service.
+
+### Shutdown
+
 During application shutdown, stop the service before closing its storage:
 
 ```go
