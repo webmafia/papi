@@ -11,6 +11,8 @@ type document struct {
 	_     openapi.Info
 	_     []openapi.Server
 	paths openapi.Paths
+	_     []openapi.SecurityScheme
+	_     string
 }
 
 func AddOperationToDocument(doc *openapi.Document, path string, op *openapi.Operation) (err error) {

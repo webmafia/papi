@@ -4,18 +4,34 @@ import (
 	"fmt"
 	"iter"
 
+	jsoniter "github.com/json-iterator/go"
 	"github.com/webmafia/papi/internal/iterate"
 )
 
 type encoderContext struct {
-	tags map[string]Tag
-	refs map[string]*Ref
+	tags    map[string]Tag
+	refs    map[string]*Ref
+	version string
 }
 
-func newEncoderContext() *encoderContext {
+func (ctx *encoderContext) writeType(s *jsoniter.Stream, typ string, nullable bool) {
+	s.WriteObjectField("type")
+	if ctx.version != version30 && nullable {
+		s.WriteArrayStart()
+		s.WriteString(typ)
+		s.WriteMore()
+		s.WriteString("null")
+		s.WriteArrayEnd()
+	} else {
+		s.WriteString(typ)
+	}
+}
+
+func newEncoderContext(version string) *encoderContext {
 	return &encoderContext{
-		tags: make(map[string]Tag),
-		refs: make(map[string]*Ref),
+		tags:    make(map[string]Tag),
+		refs:    make(map[string]*Ref),
+		version: version,
 	}
 }
 

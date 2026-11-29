@@ -34,8 +34,7 @@ func (sch *Array) encodeSchema(ctx *encoderContext, s *jsoniter.Stream) (err err
 
 	s.WriteObjectStart()
 
-	s.WriteObjectField("type")
-	s.WriteString("array")
+	ctx.writeType(s, "array", sch.Nullable)
 
 	if sch.Title != "" {
 		s.WriteMore()
@@ -49,7 +48,7 @@ func (sch *Array) encodeSchema(ctx *encoderContext, s *jsoniter.Stream) (err err
 		s.WriteString(sch.Description)
 	}
 
-	if sch.Nullable {
+	if sch.Nullable && ctx.version == version30 {
 		s.WriteMore()
 		s.WriteObjectField("nullable")
 		s.WriteBool(sch.Nullable)

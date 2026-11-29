@@ -33,8 +33,7 @@ func (sch *Number[T]) encodeSchema(ctx *encoderContext, s *jsoniter.Stream) (err
 
 	s.WriteObjectStart()
 
-	s.WriteObjectField("type")
-	s.WriteString("number")
+	ctx.writeType(s, "number", sch.Nullable)
 
 	if sch.Title != "" {
 		s.WriteMore()
@@ -48,7 +47,7 @@ func (sch *Number[T]) encodeSchema(ctx *encoderContext, s *jsoniter.Stream) (err
 		s.WriteString(sch.Description)
 	}
 
-	if sch.Nullable {
+	if sch.Nullable && ctx.version == version30 {
 		s.WriteMore()
 		s.WriteObjectField("nullable")
 		s.WriteBool(sch.Nullable)
