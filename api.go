@@ -19,10 +19,11 @@ import (
 )
 
 type API struct {
-	router route.Router
-	server fasthttp.Server
-	reg    *registry.Registry
-	opt    Options
+	router   route.Router
+	server   fasthttp.Server
+	reg      *registry.Registry
+	opt      Options
+	webhooks map[string]struct{}
 }
 
 // API options.

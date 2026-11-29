@@ -5,6 +5,7 @@ import (
 
 	jsoniter "github.com/json-iterator/go"
 	"github.com/webmafia/papi/internal/iterate"
+	"github.com/webmafia/papi/internal/oas"
 )
 
 const (
@@ -18,6 +19,7 @@ type Document struct {
 	paths           Paths
 	securitySchemes []SecurityScheme
 	version         string
+	webhooks        map[string]oas.Webhook[Schema]
 }
 
 // Create a new OpenAPI root document that is ready to be used in the API service.
@@ -37,6 +39,9 @@ func NewDocument(info Info, servers ...Server) *Document {
 func (doc *Document) SetVersion(version string) error {
 	switch version {
 	case "3.0":
+		if len(doc.webhooks) != 0 {
+			return fmt.Errorf("webhooks require OpenAPI 3.1")
+		}
 		doc.version = version30
 	case "3.1":
 		doc.version = version31
@@ -47,7 +52,7 @@ func (doc *Document) SetVersion(version string) error {
 }
 
 func (doc *Document) NumOperations() int {
-	return len(doc.paths)
+	return len(doc.paths) + len(doc.webhooks)
 }
 
 func (doc *Document) JsonEncode(s *jsoniter.Stream) (err error) {
@@ -85,6 +90,22 @@ func (doc *Document) JsonEncode(s *jsoniter.Stream) (err error) {
 	s.WriteMore()
 	s.WriteObjectField("paths")
 	doc.paths.JsonEncode(ctx, s)
+
+	if len(doc.webhooks) > 0 {
+		s.WriteMore()
+		s.WriteObjectField("webhooks")
+		s.WriteObjectStart()
+		var written bool
+		for name, webhook := range iterate.SortedMap(doc.webhooks) {
+			if written {
+				s.WriteMore()
+			}
+			written = true
+			s.WriteObjectField(name)
+			encodeWebhook(webhook, ctx, s)
+		}
+		s.WriteObjectEnd()
+	}
 
 	doc.encodeReferences(s, ctx)
 
