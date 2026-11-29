@@ -30,8 +30,7 @@ func (sch *Boolean) encodeSchema(ctx *encoderContext, s *jsoniter.Stream) (err e
 
 	s.WriteObjectStart()
 
-	s.WriteObjectField("type")
-	s.WriteString("boolean")
+	ctx.writeType(s, "boolean", sch.Nullable)
 
 	if sch.Title != "" {
 		s.WriteMore()
@@ -45,7 +44,7 @@ func (sch *Boolean) encodeSchema(ctx *encoderContext, s *jsoniter.Stream) (err e
 		s.WriteString(sch.Description)
 	}
 
-	if sch.Nullable {
+	if sch.Nullable && ctx.version == version30 {
 		s.WriteMore()
 		s.WriteObjectField("nullable")
 		s.WriteBool(sch.Nullable)

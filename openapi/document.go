@@ -5,28 +5,54 @@ import (
 
 	jsoniter "github.com/json-iterator/go"
 	"github.com/webmafia/papi/internal/iterate"
+	"github.com/webmafia/papi/internal/oas"
 )
 
-const Version = "3.0.0"
+const (
+	version30 = "3.0.0"
+	version31 = "3.1.0"
+)
 
 type Document struct {
 	info            Info
 	servers         []Server
 	paths           Paths
 	securitySchemes []SecurityScheme
+	version         string
+	webhooks        map[string]oas.Webhook[Schema]
 }
 
 // Create a new OpenAPI root document that is ready to be used in the API service.
+// Uses OpenAPI 3.0 by default. Use SetVersion to select another supported version.
 func NewDocument(info Info, servers ...Server) *Document {
 	return &Document{
 		info:    info,
 		servers: servers,
 		paths:   make(Paths),
+		version: version30,
 	}
 }
 
+// Set the OpenAPI version to "3.0" or "3.1" during startup, before encoding the document.
+// Raw schemas must use the selected version's schema syntax.
+// Unsupported versions return an error without changing the document.
+func (doc *Document) SetVersion(version string) error {
+	switch version {
+	case "3.0":
+		if len(doc.webhooks) != 0 {
+			return fmt.Errorf("webhooks require OpenAPI 3.1")
+		}
+		doc.version = version30
+	case "3.1":
+		doc.version = version31
+	default:
+		return fmt.Errorf("unsupported OpenAPI version: %q", version)
+	}
+	return nil
+}
+
 func (doc *Document) NumOperations() int {
-	return len(doc.paths)
+	return len(doc.paths) + len(doc.webhooks)
 }
 
 func (doc *Document) JsonEncode(s *jsoniter.Stream) (err error) {
@@ -34,12 +60,12 @@ func (doc *Document) JsonEncode(s *jsoniter.Stream) (err error) {
 		return
 	}
 
-	ctx := newEncoderContext()
+	ctx := newEncoderContext(doc.version)
 
 	s.WriteObjectStart()
 
 	s.WriteObjectField("openapi")
-	s.WriteString(Version)
+	s.WriteString(ctx.version)
 
 	s.WriteMore()
 	s.WriteObjectField("info")
@@ -64,6 +90,22 @@ func (doc *Document) JsonEncode(s *jsoniter.Stream) (err error) {
 	s.WriteMore()
 	s.WriteObjectField("paths")
 	doc.paths.JsonEncode(ctx, s)
+
+	if len(doc.webhooks) > 0 {
+		s.WriteMore()
+		s.WriteObjectField("webhooks")
+		s.WriteObjectStart()
+		var written bool
+		for name, webhook := range iterate.SortedMap(doc.webhooks) {
+			if written {
+				s.WriteMore()
+			}
+			written = true
+			s.WriteObjectField(name)
+			encodeWebhook(webhook, ctx, s)
+		}
+		s.WriteObjectEnd()
+	}
 
 	doc.encodeReferences(s, ctx)
 
