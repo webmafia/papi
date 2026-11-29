@@ -51,7 +51,8 @@ type Store interface {
 	// Claim atomically selects one ready delivery, assigns a new claim token and
 	// lease, and increments Attempts before filling out. Return ErrNoDelivery if
 	// none is ready. Reuse out.Payload capacity where possible; output records and
-	// bytes belong to the caller and must remain valid until its next Claim call.
+	// bytes belong to that output record and must remain valid until that same
+	// record is reused for Claim. Other claims must not overwrite its storage.
 	Claim(ctx context.Context, leaseDuration time.Duration, out *Delivery) error
 	// Finish atomically checks the claim token and unexpired lease, persists the
 	// result, and releases the claim. Return ErrLeaseLost for stale ownership.

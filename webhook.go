@@ -1,7 +1,6 @@
 package papi
 
 import (
-	"bytes"
 	"encoding"
 	stdjson "encoding/json"
 	"errors"
@@ -117,23 +116,9 @@ func (webhook *Webhook[T]) Encode(dst io.Writer, payload *T) error {
 	return s.Flush()
 }
 
-// Marshal encodes a value into owned JSON bytes. For reusable storage, prefer Encode.
-func (webhook *Webhook[T]) Marshal(payload T) ([]byte, error) {
-	var buf bytes.Buffer
-	if err := webhook.Encode(&buf, &payload); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
-}
-
-// Send performs a single delivery. SendPtr avoids copying large payload values.
-func (webhook *Webhook[T]) Send(destination WebhookDestination, payload T, timeout time.Duration) error {
-	return webhook.SendPtr(destination, &payload, timeout)
-}
-
-// SendPtr encodes directly into a pooled request body and performs one delivery.
+// Send encodes directly into a pooled request body and performs one delivery.
 // The payload is borrowed until this call returns; it must not be changed concurrently.
-func (webhook *Webhook[T]) SendPtr(destination WebhookDestination, payload *T, timeout time.Duration) error {
+func (webhook *Webhook[T]) Send(destination WebhookDestination, payload *T, timeout time.Duration) error {
 	req := fasthttp.AcquireRequest()
 	defer fasthttp.ReleaseRequest(req)
 	if err := webhook.prepare(req, destination, timeout); err != nil {

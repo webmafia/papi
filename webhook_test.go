@@ -153,7 +153,7 @@ func TestWebhookDelivery(t *testing.T) {
 	}
 	destination := WebhookDestination{URL: server.URL + "/event", Token: "secret"}
 	event := WebhookEvent{ID: "evt_1", Amount: 12.5}
-	if err := hook.SendPtr(destination, &event, time.Second); err != nil {
+	if err := hook.Send(destination, &event, time.Second); err != nil {
 		t.Fatal(err)
 	}
 	received := <-requests
@@ -168,7 +168,7 @@ func TestWebhookDelivery(t *testing.T) {
 		t.Fatalf("encoded payload changed: %+v", received)
 	}
 	raw[0] = 'x' // The borrowed buffer can be reused after SendJSON returns.
-	if err := hook.Send(destination, event, time.Second); err != nil {
+	if err := hook.Send(destination, &event, time.Second); err != nil {
 		t.Fatal(err)
 	}
 	if received = <-requests; received.body != `{"id":"evt_1","amount":12.5}` {
@@ -184,14 +184,14 @@ func TestWebhookDelivery(t *testing.T) {
 		{URL: destination.URL},
 		{URL: destination.URL, Token: "bad\r\ntoken"},
 	} {
-		if err := hook.Send(invalid, event, time.Second); err == nil {
+		if err := hook.Send(invalid, &event, time.Second); err == nil {
 			t.Fatal("invalid destination accepted")
 		}
 	}
-	if err := hook.Send(destination, event, 0); err == nil {
+	if err := hook.Send(destination, &event, 0); err == nil {
 		t.Fatal("non-positive timeout accepted")
 	}
-	if err := hook.Send(destination, WebhookEvent{Amount: math.NaN()}, time.Second); err == nil {
+	if err := hook.Send(destination, &WebhookEvent{Amount: math.NaN()}, time.Second); err == nil {
 		t.Fatal("JSON encoding error was ignored")
 	}
 	if calls.Load() != before {
@@ -199,21 +199,21 @@ func TestWebhookDelivery(t *testing.T) {
 	}
 	destination.URL = server.URL + "/redirect"
 	var status *WebhookStatusError
-	if err := hook.Send(destination, event, time.Second); !errors.As(err, &status) || status.StatusCode != 302 {
+	if err := hook.Send(destination, &event, time.Second); !errors.As(err, &status) || status.StatusCode != 302 {
 		t.Fatalf("expected redirect error, got %v", err)
 	}
 	if calls.Load() != before+1 {
 		t.Fatal("redirect was followed")
 	}
 	destination.URL = server.URL + "/retry"
-	if err := hook.Send(destination, event, time.Second); !errors.As(err, &status) || status.RetryAfter != 7*time.Second {
+	if err := hook.Send(destination, &event, time.Second); !errors.As(err, &status) || status.RetryAfter != 7*time.Second {
 		t.Fatalf("expected Retry-After, got %v", err)
 	}
 	if calls.Load() != before+2 {
 		t.Fatal("direct delivery retried")
 	}
 	destination.URL = server.URL + "/slow"
-	if err := hook.Send(destination, event, 10*time.Millisecond); !errors.Is(err, fasthttp.ErrTimeout) {
+	if err := hook.Send(destination, &event, 10*time.Millisecond); !errors.Is(err, fasthttp.ErrTimeout) {
 		t.Fatalf("expected timeout, got %v", err)
 	}
 	public, err := NewWebhook[WebhookEvent](webhookTestAPI(t, nil), WebhookOptions{Name: "public"})
@@ -221,7 +221,7 @@ func TestWebhookDelivery(t *testing.T) {
 		t.Fatal(err)
 	}
 	destination.URL = server.URL + "/event"
-	if err := public.Send(destination, event, time.Second); err != nil {
+	if err := public.Send(destination, &event, time.Second); err != nil {
 		t.Fatal(err)
 	}
 	if received = <-requests; received.token != "" {

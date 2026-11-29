@@ -21,7 +21,7 @@ type ServiceOptions struct {
 	Timeout      time.Duration // Per claim, HTTP attempt, and finish; defaults to 10 seconds.
 	MaxAttempts  int           // Includes the initial attempt; defaults to 5.
 	RetryDelay   time.Duration // Initial backoff; defaults to 1 second.
-	PollInterval time.Duration // Idle/error polling interval; defaults to 100 milliseconds.
+	PollInterval time.Duration // Recovery delay after draining stops; defaults to 1 minute.
 	OnError      func(error)   // Optional storage/worker error observer; may be called concurrently.
 }
 
@@ -46,6 +46,7 @@ type Service struct {
 	done          chan struct{}
 	publishers    sync.Pool
 	leaseDuration time.Duration
+	wake          chan struct{}
 }
 
 func NewService(api *papi.API, options ServiceOptions) (*Service, error) {
@@ -72,7 +73,7 @@ func NewService(api *papi.API, options ServiceOptions) (*Service, error) {
 		return nil, fmt.Errorf("webhook timeout is too large")
 	}
 	if options.PollInterval == 0 {
-		options.PollInterval = 100 * time.Millisecond
+		options.PollInterval = time.Minute
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Service{
@@ -80,6 +81,7 @@ func NewService(api *papi.API, options ServiceOptions) (*Service, error) {
 		stop: ctx, cancel: cancel, done: make(chan struct{}),
 		publishers:    sync.Pool{New: func() any { return new(bytes.Buffer) }},
 		leaseDuration: 3*options.Timeout + time.Second,
+		wake:          make(chan struct{}, 1),
 	}, nil
 }
 
@@ -115,7 +117,8 @@ func NewWebhook[T any](service *Service, sample T, options papi.WebhookOptions) 
 	return nil
 }
 
-// Publish persists owned JSON bytes. The caller's context only controls enqueueing.
+// Publish persists owned JSON bytes and wakes the dispatcher after enqueueing.
+// The caller's context only controls enqueueing.
 func (service *Service) Publish(ctx context.Context, name string, payload any) error {
 	service.mu.Lock()
 	if service.closed {
@@ -138,7 +141,15 @@ func (service *Service) Publish(ctx context.Context, name string, payload any) e
 	if err := def.encode(buffer, payload); err != nil {
 		return err
 	}
-	return service.options.Store.Enqueue(ctx, def.name, buffer.Bytes())
+	if err := service.options.Store.Enqueue(ctx, def.name, buffer.Bytes()); err != nil {
+		return err
+	}
+	// Coalesce wakeups, and notify only after storage has accepted the event.
+	select {
+	case service.wake <- struct{}{}:
+	default:
+	}
+	return nil
 }
 
 // Start launches the shared workers. Definitions cannot be added afterward.
@@ -149,10 +160,14 @@ func (service *Service) Start() error {
 		return fmt.Errorf("webhook service is already started or closed")
 	}
 	service.started = true
+	jobs := make(chan *deliveryWork)
+	completed := make(chan *deliveryWork, service.options.Workers)
 	for i := 0; i < service.options.Workers; i++ {
 		service.wg.Add(1)
-		go service.worker()
+		go service.worker(jobs, completed)
 	}
+	service.wg.Add(1)
+	go service.poll(jobs, completed)
 	return nil
 }
 
@@ -177,33 +192,14 @@ func (service *Service) Close(ctx context.Context) error {
 	}
 }
 
-func (service *Service) worker() {
+func (service *Service) worker(jobs <-chan *deliveryWork, completed chan<- *deliveryWork) {
 	defer service.wg.Done()
-	var delivery Delivery
-	var result DeliveryResult
-	idle := time.NewTimer(time.Hour)
-	idle.Stop()
-	defer idle.Stop()
-	for service.stop.Err() == nil {
-		delivery = Delivery{Payload: delivery.Payload[:0]}
-		ctx, cancel := context.WithTimeout(service.stop, service.options.Timeout)
-		err := service.options.Store.Claim(ctx, service.leaseDuration, &delivery)
-		cancel()
-		if err == nil {
-			err = service.process(&delivery, &result)
+	for work := range jobs {
+		work.err = service.process(&work.delivery, &work.result)
+		if work.err != nil && service.stop.Err() == nil {
+			service.report(work.err)
 		}
-		if err == nil {
-			continue
-		}
-		if !errors.Is(err, ErrNoDelivery) && service.stop.Err() == nil {
-			service.report(err)
-		}
-		idle.Reset(service.options.PollInterval)
-		select {
-		case <-idle.C:
-		case <-service.stop.Done():
-		}
-		idle.Stop()
+		completed <- work
 	}
 }
 
