@@ -16,10 +16,17 @@ import (
 
 var _ registry.TypeDescriber = (*List[struct{}])(nil)
 
+type ListSection struct {
+	Key    string `json:"key" flags:"required"`
+	Offset int    `json:"offset" flags:"required"` // Position of the section's first item in the full list.
+	Count  int    `json:"count" flags:"required"`
+}
+
 // A streaming list response.
 type List[T any] struct {
 	meta struct {
-		Total int `json:"total"`
+		Total    int           `json:"total"`
+		Sections []ListSection `json:"sections"`
 	}
 	s       *jsoniter.Stream
 	enc     jsoniter.ValEncoder
@@ -60,11 +67,22 @@ func (l *List[T]) SetTotal(i int) {
 	l.meta.Total = i
 }
 
+// Set the sections of the full list. Left out of the meta if nil.
+func (l *List[T]) SetSections(s []ListSection) {
+	l.meta.Sections = s
+}
+
 // TypeDescription implements registry.TypeDescriber.
 func (List[T]) TypeDescription(reg *registry.Registry) registry.TypeDescription {
 	return registry.TypeDescription{
 		Schema: func(_ reflect.StructTag) (schema openapi.Schema, err error) {
 			elem, err := reg.Schema(reflect.TypeFor[T]())
+
+			if err != nil {
+				return
+			}
+
+			section, err := reg.Schema(reflect.TypeFor[ListSection]())
 
 			if err != nil {
 				return
@@ -83,6 +101,12 @@ func (List[T]) TypeDescription(reg *registry.Registry) registry.TypeDescription 
 									Name: "total",
 									Schema: &openapi.Integer[int]{
 										Max: math.MaxInt,
+									},
+								},
+								{
+									Name: "sections",
+									Schema: &openapi.Array{
+										Items: section,
 									},
 								},
 							},
@@ -131,6 +155,11 @@ func (List[T]) TypeDescription(reg *registry.Registry) registry.TypeDescription 
 				s.WriteObjectStart()
 				s.WriteObjectField("total")
 				s.WriteInt(l.meta.Total)
+				if l.meta.Sections != nil {
+					s.WriteMore()
+					s.WriteObjectField("sections")
+					s.WriteVal(l.meta.Sections)
+				}
 				s.WriteObjectEnd()
 
 				s.WriteObjectEnd()
